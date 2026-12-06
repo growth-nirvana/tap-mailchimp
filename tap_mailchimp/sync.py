@@ -1,7 +1,10 @@
+import datetime
 import json
 import time
 import random
 import tarfile
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 
 import singer
 from singer import metrics, metadata, Transformer
@@ -101,41 +104,15 @@ def sync_endpoint(client,
 
     write_schema(catalog, stream_name)
 
-    page_size = client.page_size
-    offset = 0
-    has_more = True
-    while has_more:
-        params = {
-            'count': page_size,
-            'offset': offset,
-            **static_params
-        }
+    params = dict(static_params)
+    if bookmark_query_field:
+        params[bookmark_query_field] = last_datetime
+    params['fields'] = format_selected_fields(catalog, stream_name, data_key,
+                                              skip=set(parent_ids or {}))
+    LOGGER.info('%s - Syncing %s%s', stream_name, path,
+                ' since {}'.format(last_datetime) if bookmark_query_field else '')
 
-        if bookmark_query_field:
-            params[bookmark_query_field] = last_datetime
-
-        LOGGER.info('%s - Syncing - %scount: %s, offset: %s',
-                    stream_name,
-                    'since: {}, '.format(last_datetime) if bookmark_query_field else '',
-                    page_size,
-                    offset)
-
-        formatted_selected_fields = format_selected_fields(catalog, stream_name, data_key,
-                                                           skip=set(parent_ids or {}))
-
-        params['fields'] = formatted_selected_fields
-
-        data = client.get(
-            path,
-            params=params,
-            endpoint=stream_name)
-
-
-        raw_records = data.get(data_key) or []
-
-        if len(raw_records) < page_size:
-            has_more = False
-
+    for raw_records in fetch_pages(client, path, params, data_key, stream_name):
         max_bookmark_field = process_records(catalog,
                                              stream_name,
                                              map(transform, raw_records),
@@ -148,9 +125,56 @@ def sync_endpoint(client,
                            bookmark_path,
                            max_bookmark_field)
 
-        offset += page_size
-
     return ids
+
+def fetch_pages(client, path, params, data_key, stream_name):
+    """Every page of a collection, in order, each a list of records.
+
+    The first page says how many items there are (total_items); the rest are fetched side by
+    side, client.max_concurrency at a time (Mailchimp allows 10 connections per key), and still
+    yielded in offset order, so bookmarks written after each page only move forward. At most
+    max_concurrency pages are held at once. Without total_items, pages are read one by one until
+    a short page."""
+    page_size = client.page_size
+
+    def get(offset):
+        return client.get(path, params={**params, 'count': page_size, 'offset': offset},
+                          endpoint=stream_name)
+
+    first = get(0)
+    records = first.get(data_key) or []
+    total = first.get('total_items')
+    yield records
+    if len(records) < page_size:
+        return
+    if not isinstance(total, int) or client.max_concurrency <= 1:
+        offset = page_size
+        while True:
+            records = get(offset).get(data_key) or []
+            yield records
+            if len(records) < page_size:
+                return
+            offset += page_size
+    offsets = list(range(page_size, total, page_size))
+    pages = len(offsets) + 1
+    with ThreadPoolExecutor(max_workers=client.max_concurrency) as pool:
+        pending = deque()
+        upcoming = iter(offsets)
+        for offset in upcoming:
+            pending.append((offset, pool.submit(get, offset)))
+            if len(pending) >= client.max_concurrency:
+                break
+        done = 1
+        while pending:
+            offset, future = pending.popleft()
+            records = future.result().get(data_key) or []
+            done += 1
+            if done % 10 == 0 or done == pages:
+                LOGGER.info('%s - %s: page %s of %s (%s items)', stream_name, path, done, pages, total)
+            nxt = next(upcoming, None)
+            if nxt is not None:
+                pending.append((nxt, pool.submit(get, nxt)))
+            yield records
 
 def get_dependants(endpoint_config):
     dependants = endpoint_config.get('dependants', [])
@@ -210,7 +234,9 @@ def sync_stream(client,
                                 id_bag,
                                 child_stream_name,
                                 child_endpoint_config,
-                                bookmark_path=bookmark_path + [_id, child_stream_name],
+                                # Under the child's own name (bookmarks.list_members.<list id>), so
+                                # a state's bookmark for a stream is that stream's progress only.
+                                bookmark_path=[child_stream_name] + id_path + [_id],
                                 id_path=id_path + [_id])
 
 def get_batch_info(client, batch_id):
@@ -289,6 +315,7 @@ def stream_email_activity(client, catalog, state, archive_url):
                         rawoperations = tar.extractfile(file)
                         file_content = rawoperations.read().decode('utf-8')
                         operations = json.loads(file_content)
+                        file_content = ''  # parsed: free the text before the records go out
                     except json.JSONDecodeError as e:
                         if e.args[0] == 'Expecting value: line 1 column 1 (char 0)' and len(file_content.strip()) == 0:
                             LOGGER.info("Skipping the empty file: %s", file.name)
@@ -296,15 +323,22 @@ def stream_email_activity(client, catalog, state, archive_url):
                         else:
                             raise Exception("Invalid file format: %s" % file.name) from e
 
-                    for i, operation in enumerate(operations):
+                    # Oldest first, each operation's response dropped once its records are out,
+                    # so a file of big campaigns is held once (parsed), not twice.
+                    operations.reverse()
+                    i = -1
+                    while operations:
+                        operation = operations.pop()
+                        i += 1
                         campaign_id = operation['operation_id']
                         last_bookmark = state.get('bookmarks', {}).get(stream_name, {}).get(campaign_id)
                         LOGGER.info("reports_email_activity - [batch operation %s] Processing records for campaign %s", i, campaign_id)
                         if operation['status_code'] != 200:
                             failed_campaign_ids.append(campaign_id)
                         else:
-                            response = json.loads(operation['response'])
-                            email_activities = response['emails']
+                            body = json.loads(operation.pop('response'))
+                            email_activities = body.pop('emails')
+                            del body
                             max_bookmark_field = process_records(
                                 catalog,
                                 stream_name,
@@ -316,6 +350,18 @@ def stream_email_activity(client, catalog, state, archive_url):
                                            max_bookmark_field)
                 file = tar.next()
     return failed_campaign_ids
+
+def email_activity_since(bookmark, start_date, lookback_days):
+    """Where a campaign's activity is read from: its bookmark (the latest event seen) less
+    lookback_days, for events Mailchimp records late; never before start_date. No bookmark:
+    start_date. Rows read twice are the same events (the loader keeps one per key)."""
+    if not bookmark:
+        return start_date
+    if not lookback_days:
+        return bookmark
+    since = strptime_to_utc(bookmark) - datetime.timedelta(days=lookback_days)
+    since = max(since, strptime_to_utc(start_date))
+    return since.strftime('%Y-%m-%dT%H:%M:%SZ')
 
 def sync_email_activity(client, catalog, state, start_date, campaign_ids, batch_id=None):
     if batch_id:
@@ -329,7 +375,9 @@ def sync_email_activity(client, catalog, state, start_date, campaign_ids, batch_
 
         operations = []
         for campaign_id in campaign_ids:
-            since = get_bookmark(state, ['reports_email_activity', campaign_id], start_date)
+            since = email_activity_since(
+                get_bookmark(state, ['reports_email_activity', campaign_id], None),
+                start_date, client.email_activity_lookback_days)
             operations.append({
                 'method': 'GET',
                 'path': '/reports/{}/email-activity'.format(campaign_id),
