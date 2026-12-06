@@ -1,26 +1,71 @@
+import json
 import re
 
 import backoff
 import requests
 import singer
+from requests.adapters import HTTPAdapter
 from requests.exceptions import ConnectionError, Timeout # pylint: disable=redefined-builtin
 from singer import metrics
 
 LOGGER = singer.get_logger()
 
 REQUEST_TIMEOUT = 300
+TAP_NAME = 'tap-mailchimp'
+# Mailchimp allows 10 simultaneous connections per API key.
+MAX_CONCURRENCY = 10
+# What a REQUEST FAILED line may carry of Mailchimp's error title: code-like words only.
+_ERROR_CODE = re.compile(r'^[A-Za-z][A-Za-z0-9 ]{0,60}$')
 
-class MailchimpForbiddenError(Exception):
+class MailchimpError(Exception):
+    """A failed response: its HTTP status and Mailchimp's short title, never the key."""
+    status = None
+    title = None
+
+    def __init__(self, message='', status=None, title=None):
+        super().__init__(message)
+        self.status = status
+        self.title = title
+
+class MailchimpForbiddenError(MailchimpError):
     pass
 
-class ClientRateLimitError(Exception):
+class ClientRateLimitError(MailchimpError):
     pass
 
-class Server5xxError(Exception):
+class Server5xxError(MailchimpError):
     pass
 
-class MailchimpAuthError(Exception):
+class MailchimpAuthError(MailchimpError):
     """Mailchimp refused the API key or access token (401). Never carries the key."""
+
+def request_failure(endpoint, status=None, title=None, attempts=1, seconds=None):
+    """The fields of one REQUEST FAILED line: the tap, stream, HTTP status, a short error code
+    (Mailchimp's title as one word), attempts and seconds. Never the key, URL or message."""
+    out = {'tap': TAP_NAME, 'attempts': int(attempts)}
+    if endpoint:
+        out['stream'] = re.sub(r'[^A-Za-z0-9_]', '_', str(endpoint))[:128]
+    if status is not None:
+        out['status'] = int(status)
+    if isinstance(title, str) and _ERROR_CODE.match(title):
+        out['error'] = re.sub(r'\s+', '_', title.strip())
+    if seconds is not None:
+        out['seconds'] = round(float(seconds), 1)
+    return out
+
+def log_request_failed(endpoint, status=None, title=None, attempts=1, seconds=None):
+    # One line: the runner reads the last REQUEST FAILED line a tap logs.
+    LOGGER.error('REQUEST FAILED %s', json.dumps(
+        request_failure(endpoint, status, title, attempts, seconds), sort_keys=True))
+
+def _gave_up(details):
+    """backoff's on_giveup: the retried request failed for the last time."""
+    error = details.get('exception')
+    log_request_failed(details.get('kwargs', {}).get('endpoint'),
+                       getattr(error, 'status', None),
+                       getattr(error, 'title', None) or (type(error).__name__ if error else None),
+                       details.get('tries', 1),
+                       details.get('elapsed'))
 
 def data_center(config):
     """The data center an API key belongs to: `dc` when given, else the key's suffix
@@ -41,7 +86,7 @@ def _title(response):
         title = (response.json() or {}).get('title')
     except ValueError:
         title = None
-    return ': {}'.format(title) if title else ''
+    return title if isinstance(title, str) else None
 
 # pylint: disable=R0902
 class MailchimpClient:
@@ -50,12 +95,19 @@ class MailchimpClient:
         self.__access_token = config.get('access_token')
         self.__api_key = (config.get('api_key') or '').strip() or None
         self.__session = requests.Session()
+        # Pages of one endpoint are fetched side by side (sync.fetch_pages), at most this many at
+        # once; Mailchimp allows 10 connections per key.
+        self.max_concurrency = max(1, min(MAX_CONCURRENCY, int(config.get('max_concurrency') or 1)))
+        adapter = HTTPAdapter(pool_connections=MAX_CONCURRENCY, pool_maxsize=MAX_CONCURRENCY)
+        self.__session.mount('https://', adapter)
         self.__base_url = None
         self.page_size = int(config.get('page_size', '1000'))
         # How long to wait for a batch (reports_email_activity) to finish: a runner whose run has
         # a time limit stops waiting first, so the run fails as itself and the next one resumes
         # the batch from the state.
         self.batch_wait_seconds = int(config.get('batch_wait_seconds') or 43200)
+        # reports_email_activity re-reads this many days before each campaign's bookmark.
+        self.email_activity_lookback_days = float(config.get('email_activity_lookback_days') or 0)
 
         # performs date-window calculation for fetching campaigns
         try:
@@ -105,11 +157,13 @@ class MailchimpClient:
     @backoff.on_exception(backoff.expo,
                           Timeout, # Backoff for request timeout
                           max_tries=5,
-                          factor=2)
+                          factor=2,
+                          on_giveup=_gave_up)
     @backoff.on_exception(backoff.expo,
                           (Server5xxError, ClientRateLimitError, ConnectionError),
                           max_tries=6,
-                          factor=3)
+                          factor=3,
+                          on_giveup=_gave_up)
     def request(self, method, path=None, url=None, s3=False, **kwargs):
         if url is None and self.__base_url is None:
             self.get_base_url()
@@ -117,11 +171,9 @@ class MailchimpClient:
         if url is None and path:
             url = self.__base_url + '/3.0' + path
 
-        if 'endpoint' in kwargs:
-            endpoint = kwargs['endpoint']
-            del kwargs['endpoint']
-        else:
-            endpoint = None
+        # Left in kwargs for backoff's handlers (the REQUEST FAILED line names the stream).
+        endpoint = kwargs.get('endpoint')
+        kwargs = {k: v for k, v in kwargs.items() if k != 'endpoint'}
 
         if 'headers' not in kwargs:
             kwargs['headers'] = {}
@@ -147,19 +199,24 @@ class MailchimpClient:
             response = self.__session.request(method, url, timeout=self.__request_timeout, **kwargs) # Pass request timeout
             timer.tags[metrics.Tag.http_status_code] = response.status_code
 
-        if response.status_code >= 500:
-            raise Server5xxError()
+        status = response.status_code
+        if status >= 500:
+            raise Server5xxError('Mailchimp server error {}'.format(status), status, _title(response))
 
-        if response.status_code == 429:
-            raise ClientRateLimitError()
+        if status == 429:
+            raise ClientRateLimitError('Mailchimp rate limit (status 429 Too Many Requests)', status, _title(response))
 
-        if response.status_code == 401:
-            raise MailchimpAuthError(
-                'Mailchimp refused the API key (HTTP 401{}); add a working key'.format(_title(response)))
-
-        if response.status_code == 403:
-            raise MailchimpForbiddenError(
-                'HTTP-error-code: 403, Error: {}'.format(response.text))
+        if status >= 400:
+            title = _title(response)
+            if status != 403:  # 403: discovery leaves the stream out; not a failure
+                log_request_failed(endpoint, status, title)
+            if status == 401:
+                raise MailchimpAuthError(
+                    'Mailchimp refused the API key (error 401 Unauthorized{}); add a working key'.format(
+                        ': ' + title if title else ''), status, title)
+            if status == 403:
+                raise MailchimpForbiddenError(
+                    'HTTP-error-code: 403, Error: {}'.format(response.text), status, title)
 
         response.raise_for_status()
 

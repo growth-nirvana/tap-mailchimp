@@ -1,5 +1,12 @@
 # Changelog
 
+# 1.5.0+aria.1 (growth-nirvana, the `aria` branch)
+  * `max_concurrency` (1-10, Mailchimp's limit per key): after the first page, a collection's pages are fetched side by side and still written in order (at most that many pages held)
+  * One `REQUEST FAILED {json}` line per request given up on (tap, stream, status, Mailchimp's title as one word, attempts, seconds), never the key or URL; 429/5xx/timeouts still retried with back-off first
+  * `list_members` bookmarks live under `bookmarks.list_members.<list id>` (were under `lists`), so a state's bookmark for a stream is that stream's own progress
+  * `email_activity_lookback_days`: each campaign's activity is re-read from its bookmark less this many days (never before start_date)
+  * The email activity archive: each operation's response is dropped once its rows are out
+
 # 1.4.0+aria.1 (growth-nirvana, the `aria` branch)
   * `api_key` alone signs in: the data center comes from the key's `-<dc>` suffix (`dc` still wins)
   * A refused key (HTTP 401) fails at once with Mailchimp's title, never retried, never the key

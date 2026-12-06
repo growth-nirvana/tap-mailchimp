@@ -1,5 +1,8 @@
 """The aria branch: the data center from the key, a refused key, segment_id on segment members,
 list members oldest change first, and no pre-signed URL in the log."""
+import json
+import threading
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -8,7 +11,8 @@ from singer.catalog import Catalog, CatalogEntry, Schema
 import importlib
 
 sync_mod = importlib.import_module("tap_mailchimp.sync")
-from tap_mailchimp.client import MailchimpAuthError, MailchimpClient, data_center
+from tap_mailchimp.client import (ClientRateLimitError, MailchimpAuthError, MailchimpClient,
+                                  MailchimpForbiddenError, data_center)
 from tap_mailchimp.schema import STREAMS, get_schemas
 
 
@@ -48,7 +52,7 @@ class RefusedKeyTest(unittest.TestCase):
             with self.assertRaises(MailchimpAuthError) as caught:
                 client.get("/", endpoint="ping")
         self.assertEqual(request.call_count, 1)  # never retried
-        self.assertIn("HTTP 401: API Key Invalid", str(caught.exception))
+        self.assertIn("error 401 Unauthorized: API Key Invalid", str(caught.exception))
         self.assertNotIn("secretkey", str(caught.exception))
 
 
@@ -115,7 +119,7 @@ class ListMembersOrderTest(unittest.TestCase):
             return {"members": [{"id": "m1", "list_id": "L1", "last_changed": "2026-12-01T00:00:00+00:00", "_links": []}]}
 
         client.get.side_effect = get
-        state = {"bookmarks": {"lists": {"L1": {"list_members": {"datetime": "2026-11-01T00:00:00Z"}}}}}
+        state = {"bookmarks": {"list_members": {"L1": {"datetime": "2026-11-01T00:00:00Z"}}}}
         with patch.object(sync_mod.singer, "write_record"), patch.object(sync_mod.singer, "write_schema"), \
                 patch.object(sync_mod.singer, "write_state"):
             sync_mod.sync(client, catalog, state, "2020-01-01T00:00:00Z")
@@ -123,7 +127,163 @@ class ListMembersOrderTest(unittest.TestCase):
         params = members.kwargs["params"]
         self.assertEqual((params["sort_field"], params["sort_dir"]), ("last_changed", "ASC"))
         self.assertEqual(params["since_last_changed"], "2026-11-01T00:00:00Z")
-        self.assertEqual(state["bookmarks"]["lists"]["L1"]["list_members"]["datetime"], "2026-12-01T00:00:00+00:00")
+        # Under the stream's own name: the runner's checkpoints read bookmarks by stream.
+        self.assertEqual(state["bookmarks"]["list_members"]["L1"]["datetime"], "2026-12-01T00:00:00+00:00")
+        self.assertNotIn("lists", state["bookmarks"])
+
+
+class RequestFailedTest(unittest.TestCase):
+    def _lines(self, logger):
+        return [c.args[1] for c in logger.error.call_args_list if c.args and c.args[0] == "REQUEST FAILED %s"]
+
+    def test_refused_key_logs_one_line(self):
+        client = MailchimpClient({"api_key": "secretkey-us1"})
+        refused = _response(401, {"title": "API Key Invalid"})
+        with patch.object(client._MailchimpClient__session, "request", return_value=refused), \
+                patch("tap_mailchimp.client.LOGGER") as logger:
+            with self.assertRaises(MailchimpAuthError):
+                client.get("/lists", endpoint="lists")
+        lines = self._lines(logger)
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(json.loads(lines[0]), {"tap": "tap-mailchimp", "stream": "lists", "status": 401,
+                                                "error": "API_Key_Invalid", "attempts": 1})
+        self.assertNotIn("secretkey", lines[0])
+
+    def test_rate_limit_retried_then_one_line_with_attempts(self):
+        client = MailchimpClient({"api_key": "k-us1"})
+        limited = _response(429, {"title": "Too Many Requests"})
+        with patch.object(client._MailchimpClient__session, "request", return_value=limited) as request, \
+                patch("time.sleep"), patch("tap_mailchimp.client.LOGGER") as logger:
+            with self.assertRaises(ClientRateLimitError):
+                client.get("/campaigns", endpoint="campaigns")
+        self.assertEqual(request.call_count, 6)
+        line = json.loads(self._lines(logger)[-1])
+        self.assertEqual((line["status"], line["attempts"], line["stream"]), (429, 6, "campaigns"))
+
+    def test_server_error_recovers_without_a_line(self):
+        client = MailchimpClient({"api_key": "k-us1"})
+        answers = [_response(503), _response(200, {"lists": []})]
+        with patch.object(client._MailchimpClient__session, "request", side_effect=answers), \
+                patch("time.sleep"), patch("tap_mailchimp.client.LOGGER") as logger:
+            self.assertEqual(client.get("/lists", endpoint="lists"), {"lists": []})
+        self.assertEqual(self._lines(logger), [])
+
+    def test_forbidden_is_not_a_failure_line(self):
+        client = MailchimpClient({"api_key": "k-us1"})
+        with patch.object(client._MailchimpClient__session, "request", return_value=_response(403)), \
+                patch("tap_mailchimp.client.LOGGER") as logger:
+            with self.assertRaises(MailchimpForbiddenError):
+                client.get("/automations", endpoint="automations")
+        self.assertEqual(self._lines(logger), [])
+
+
+class FetchPagesTest(unittest.TestCase):
+    def _client(self, total, concurrency, page_size=2):
+        client = MagicMock()
+        client.page_size = page_size
+        client.max_concurrency = concurrency
+        state = {"active": 0, "peak": 0}
+        lock = threading.Lock()
+
+        def get(path, params, endpoint):
+            with lock:
+                state["active"] += 1
+                state["peak"] = max(state["peak"], state["active"])
+            time.sleep(0.01)
+            with lock:
+                state["active"] -= 1
+            start = params["offset"]
+            return {"members": list(range(start, min(start + page_size, total))), "total_items": total}
+
+        client.get.side_effect = get
+        return client, state
+
+    def test_pages_in_order_side_by_side_bounded(self):
+        client, state = self._client(total=21, concurrency=4)
+        pages = list(sync_mod.fetch_pages(client, "/lists/L1/members", {"fields": "x"}, "members", "list_members"))
+        self.assertEqual([r for page in pages for r in page], list(range(21)))
+        self.assertEqual(client.get.call_count, 11)
+        self.assertGreater(state["peak"], 1)
+        self.assertLessEqual(state["peak"], 4)
+
+    def test_one_at_a_time(self):
+        client, state = self._client(total=7, concurrency=1)
+        pages = list(sync_mod.fetch_pages(client, "/lists", {}, "members", "lists"))
+        self.assertEqual([r for page in pages for r in page], list(range(7)))
+        self.assertEqual(state["peak"], 1)
+
+    def test_short_first_page_is_the_only_one(self):
+        client, _ = self._client(total=1, concurrency=4)
+        self.assertEqual(list(sync_mod.fetch_pages(client, "/lists", {}, "members", "lists")), [[0]])
+        self.assertEqual(client.get.call_count, 1)
+
+    def test_concurrency_capped_at_mailchimps_ten(self):
+        self.assertEqual(MailchimpClient({"api_key": "k-us1", "max_concurrency": 50}).max_concurrency, 10)
+        self.assertEqual(MailchimpClient({"api_key": "k-us1"}).max_concurrency, 1)
+
+
+class EmailActivitySinceTest(unittest.TestCase):
+    def test_no_bookmark_is_start_date(self):
+        self.assertEqual(sync_mod.email_activity_since(None, "2026-01-01T00:00:00Z", 1), "2026-01-01T00:00:00Z")
+
+    def test_lookback_before_the_bookmark(self):
+        self.assertEqual(sync_mod.email_activity_since("2026-12-05T10:00:00+00:00", "2026-01-01T00:00:00Z", 1),
+                         "2026-12-04T10:00:00Z")
+
+    def test_never_before_start_date(self):
+        self.assertEqual(sync_mod.email_activity_since("2026-01-01T10:00:00+00:00", "2026-01-01T00:00:00Z", 3),
+                         "2026-01-01T00:00:00Z")
+
+    def test_no_lookback_is_the_bookmark(self):
+        self.assertEqual(sync_mod.email_activity_since("2026-12-05T10:00:00+00:00", "2026-01-01T00:00:00Z", 0),
+                         "2026-12-05T10:00:00+00:00")
+
+    def test_batch_operations_read_from_the_lookback(self):
+        catalog = _catalog("reports_email_activity")
+        client = MagicMock()
+        client.email_activity_lookback_days = 1
+        client.post.return_value = {"id": "b1"}
+        state = {"bookmarks": {"reports_email_activity": {"c1": "2026-12-05T10:00:00+00:00"}}}
+        with patch.object(sync_mod, "poll_email_activity", side_effect=RuntimeError("stop")), \
+                patch.object(sync_mod.singer, "write_state"):
+            with self.assertRaises(RuntimeError):
+                sync_mod.sync_email_activity(client, catalog, state, "2026-01-01T00:00:00Z", ["c1", "c2"])
+        operations = client.post.call_args.kwargs["json"]["operations"]
+        self.assertEqual([o["params"]["since"] for o in operations], ["2026-12-04T10:00:00Z", "2026-01-01T00:00:00Z"])
+
+
+class EmailActivityArchiveTest(unittest.TestCase):
+    def test_each_activity_a_row_in_order_and_bookmarked_per_campaign(self):
+        import io
+        import tarfile
+
+        def op(campaign, emails, status=200):
+            return {"operation_id": campaign, "status_code": status,
+                    "response": json.dumps({"emails": emails, "_links": []})}
+
+        ops = [op("c1", [{"campaign_id": "c1", "email_id": "e1", "list_id": "L1", "_links": [],
+                          "activity": [{"action": "open", "timestamp": "2026-12-01T00:00:00+00:00"},
+                                       {"action": "click", "timestamp": "2026-12-02T00:00:00+00:00", "url": "u"}]}]),
+               op("c2", [], status=404)]
+        buf = io.BytesIO()
+        with tarfile.open(mode="w:gz", fileobj=buf) as tar:
+            data = json.dumps(ops).encode()
+            info = tarfile.TarInfo("1.json")
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        buf.seek(0)
+        archive = MagicMock()
+        archive.raw = buf
+        client = MagicMock()
+        client.request.return_value.__enter__.return_value = archive
+        written, state = [], {}
+        with patch.object(sync_mod.singer, "write_record", side_effect=lambda s, r: written.append(r)), \
+                patch.object(sync_mod.singer, "write_schema"), patch.object(sync_mod.singer, "write_state"):
+            failed = sync_mod.stream_email_activity(client, _catalog("reports_email_activity"), state, "https://s3/x")
+        self.assertEqual([(r["action"], r["campaign_id"], r["email_id"]) for r in written],
+                         [("open", "c1", "e1"), ("click", "c1", "e1")])
+        self.assertEqual(failed, ["c2"])
+        self.assertEqual(state["bookmarks"]["reports_email_activity"], {"c1": "2026-12-02T00:00:00+00:00"})
 
 
 if __name__ == "__main__":
