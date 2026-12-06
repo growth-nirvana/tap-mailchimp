@@ -1,5 +1,13 @@
 # Changelog
 
+# 1.4.0+aria.1 (growth-nirvana, the `aria` branch)
+  * `api_key` alone signs in: the data center comes from the key's `-<dc>` suffix (`dc` still wins)
+  * A refused key (HTTP 401) fails at once with Mailchimp's title, never retried, never the key
+  * `list_members`: oldest change first (`sort_field=last_changed`), so the bookmark never passes a member a later page holds
+  * `list_segment_members` rows carry `segment_id`; keys `list_id, segment_id, id` (`list_segments`: `list_id, id`)
+  * `batch_wait_seconds`: how long to wait for a `reports_email_activity` batch (default 12 hours)
+  * The batch archive's pre-signed URL is logged without its signature
+
 
 # 1.4.0
   * Allow nullable object fields (e.g. `merge_fields`, `interests`) in stream JSON Schemas [#77](https://github.com/singer-io/tap-mailchimp/pull/77)

@@ -19,7 +19,7 @@ This tap:
 
 ## Configuration
 
-This tap requires a `config.json` which specifies details regarding authentication and other options. **`access_token` or (`api_key` and `dc`) are required**
+This tap requires a `config.json` which specifies details regarding authentication and other options. **`access_token` or `api_key` is required** (`dc` is optional: an API key ends in its data center, e.g. `-us21`)
 
 Config properties:
 
@@ -31,6 +31,7 @@ Config properties:
 | `start_date` | Y | "2010-01-01T00:00:00Z" | The default start date to use for date modified replication, when available. |
 | `user_agent` | N | "Vandelay Industries ETL Runner" | The user agent to send on every request. |
 | `request_timeout` | N | 300 | Time for which request should wait to get response. |
+| `batch_wait_seconds` | N | 7200 | Seconds to wait for a `reports_email_activity` batch before failing (default 43200). |
 | `email_activity_date_window` | N | 30 | Used to fetch campaigns that are sent in the last `x` days to retrive `reports_email_activity` stream |
 
 ## Usage 
