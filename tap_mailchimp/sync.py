@@ -82,7 +82,8 @@ def sync_endpoint(client,
                   static_params,
                   bookmark_path,
                   bookmark_query_field,
-                  bookmark_field):
+                  bookmark_field,
+                  parent_ids=None):
     bookmark_path = bookmark_path + ['datetime']
     last_datetime = get_bookmark(state, bookmark_path, start_date)
     ids = []
@@ -92,7 +93,10 @@ def sync_endpoint(client,
         _id = record.get('id')
         if _id:
             ids.append(_id)
-        del record['_links']
+        record.pop('_links', None)
+        # Ids of the parents the path was built from (list_segment_members' segment_id).
+        for field, value in (parent_ids or {}).items():
+            record[field] = str(value)
         return record
 
     write_schema(catalog, stream_name)
@@ -116,7 +120,8 @@ def sync_endpoint(client,
                     page_size,
                     offset)
 
-        formatted_selected_fields = format_selected_fields(catalog, stream_name, data_key)
+        formatted_selected_fields = format_selected_fields(catalog, stream_name, data_key,
+                                                           skip=set(parent_ids or {}))
 
         params['fields'] = formatted_selected_fields
 
@@ -126,7 +131,7 @@ def sync_endpoint(client,
             endpoint=stream_name)
 
 
-        raw_records = data.get(data_key)
+        raw_records = data.get(data_key) or []
 
         if len(raw_records) < page_size:
             has_more = False
@@ -186,7 +191,9 @@ def sync_stream(client,
                                    endpoint_config.get('params', {}),
                                    bookmark_path,
                                    endpoint_config.get('bookmark_query_field'),
-                                   endpoint_config.get('bookmark_field'))
+                                   endpoint_config.get('bookmark_field'),
+                                   parent_ids={field: id_path[index] for field, index
+                                               in endpoint_config.get('parent_ids', {}).items()})
 
         if endpoint_config.get('store_ids'):
             id_bag[stream_name] = stream_ids
@@ -242,8 +249,8 @@ def poll_email_activity(client, state, batch_id):
 
         if data['status'] == 'finished':
             return data
-        elif (time.time() - start_time) > MAX_RETRY_ELAPSED_TIME:
-            message = 'Mailchimp campaigns export is still in progress after {} seconds. Will continue with this export on the next sync.'.format(MAX_RETRY_ELAPSED_TIME)
+        elif (time.time() - start_time) > client.batch_wait_seconds:
+            message = 'Mailchimp campaigns export is still in progress after {} seconds. Will continue with this export on the next sync.'.format(client.batch_wait_seconds)
             LOGGER.error(message)
             raise Exception(message)
 
@@ -369,7 +376,7 @@ def get_selected_streams(catalog):
             selected_streams.add(stream.tap_stream_id)
     return list(selected_streams)
 
-def format_selected_fields(catalog, stream_name, data_key, extra_fields=None):
+def format_selected_fields(catalog, stream_name, data_key, extra_fields=None, skip=()):
     """Given a catalog with selected metadata return a comma separated string
     of the `data_key.field_name` for every selected field in the catalog plus
     the `extra_fields` defined below
@@ -384,6 +391,8 @@ def format_selected_fields(catalog, stream_name, data_key, extra_fields=None):
     fields = catalog.get_stream(stream_name).schema.properties.keys()
     formatted_field_names = []
     for field in fields:
+        if field in skip:  # filled by the tap, not Mailchimp
+            continue
         field_metadata = mdata.get(('properties', field))
         if should_sync_field(field_metadata.get('inclusion'), field_metadata.get('selected')):
             formatted_field_names.append(data_key+'.'+field)
@@ -518,6 +527,13 @@ def sync(client, catalog, state, start_date):
                 'list_members': {
                     'path': '/lists/{}/members',
                     'data_path': 'members',
+                    # Oldest change first: the bookmark (the latest last_changed seen) never
+                    # passes a member a later page still holds, so a sync cut short resumes
+                    # without a gap.
+                    'params': {
+                        'sort_field': 'last_changed',
+                        'sort_dir': 'ASC'
+                    },
                     'bookmark_query_field': 'since_last_changed',
                     'bookmark_field': 'last_changed'
                 },
@@ -527,7 +543,9 @@ def sync(client, catalog, state, start_date):
                     'children': {
                         'list_segment_members': {
                             'path': '/lists/{}/segments/{}/members',
-                            'data_path': 'members'
+                            'data_path': 'members',
+                            # A member is in many segments: each row names its segment.
+                            'parent_ids': {'segment_id': 1}
                         }
                     }
                 }

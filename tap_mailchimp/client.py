@@ -1,3 +1,5 @@
+import re
+
 import backoff
 import requests
 import singer
@@ -17,15 +19,43 @@ class ClientRateLimitError(Exception):
 class Server5xxError(Exception):
     pass
 
+class MailchimpAuthError(Exception):
+    """Mailchimp refused the API key or access token (401). Never carries the key."""
+
+def data_center(config):
+    """The data center an API key belongs to: `dc` when given, else the key's suffix
+    (Mailchimp keys end in -<dc>, e.g. ...-us21)."""
+    if config.get('dc'):
+        return str(config['dc']).strip()
+    key = str(config.get('api_key') or '').strip()
+    _, sep, suffix = key.rpartition('-')
+    if not sep or not re.fullmatch(r'[a-z]+[0-9]+', suffix):
+        raise MailchimpAuthError(
+            'The Mailchimp API key has no data center suffix (keys end in -us1, -us21, ...); '
+            'copy the whole key from Account > Extras > API keys')
+    return suffix
+
+def _title(response):
+    """Mailchimp's short error title ("API Key Invalid"), never the request or the key."""
+    try:
+        title = (response.json() or {}).get('title')
+    except ValueError:
+        title = None
+    return ': {}'.format(title) if title else ''
+
 # pylint: disable=R0902
 class MailchimpClient:
     def __init__(self, config):
         self.__user_agent = config.get('user_agent')
         self.__access_token = config.get('access_token')
-        self.__api_key = config.get('api_key')
+        self.__api_key = (config.get('api_key') or '').strip() or None
         self.__session = requests.Session()
         self.__base_url = None
         self.page_size = int(config.get('page_size', '1000'))
+        # How long to wait for a batch (reports_email_activity) to finish: a runner whose run has
+        # a time limit stops waiting first, so the run fails as itself and the next one resumes
+        # the batch from the state.
+        self.batch_wait_seconds = int(config.get('batch_wait_seconds') or 43200)
 
         # performs date-window calculation for fetching campaigns
         try:
@@ -48,7 +78,7 @@ class MailchimpClient:
 
         if not self.__access_token and self.__api_key:
             self.__base_url = 'https://{}.api.mailchimp.com'.format(
-                config.get('dc'))
+                data_center(config))
 
     def __enter__(self):
         return self
@@ -111,7 +141,9 @@ class MailchimpClient:
             kwargs['stream'] = True
 
         with metrics.http_request_timer(endpoint) as timer:
-            LOGGER.info("Executing %s request to %s with params: %s", method, url, kwargs.get('params'))
+            # The batch archive is a pre-signed S3 URL: log where it is, never its signature.
+            logged_url = url.split('?', 1)[0] if s3 else url
+            LOGGER.info("Executing %s request to %s with params: %s", method, logged_url, kwargs.get('params'))
             response = self.__session.request(method, url, timeout=self.__request_timeout, **kwargs) # Pass request timeout
             timer.tags[metrics.Tag.http_status_code] = response.status_code
 
@@ -120,6 +152,10 @@ class MailchimpClient:
 
         if response.status_code == 429:
             raise ClientRateLimitError()
+
+        if response.status_code == 401:
+            raise MailchimpAuthError(
+                'Mailchimp refused the API key (HTTP 401{}); add a working key'.format(_title(response)))
 
         if response.status_code == 403:
             raise MailchimpForbiddenError(
