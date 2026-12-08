@@ -288,3 +288,53 @@ class EmailActivityArchiveTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OAuthTokenTest(unittest.TestCase):
+    """An OAuth access token (Hotglue's, or the runner's sign-in): the data center from Mailchimp's
+    metadata, then a Bearer header on every API call; API keys keep Basic auth."""
+
+    def test_metadata_then_bearer(self):
+        client = MailchimpClient({"access_token": " tok123 "})
+        answers = [_response(200, {"dc": "us6", "api_endpoint": "https://us6.api.mailchimp.com"}), _response(200, {"ok": 1})]
+        with patch.object(client._MailchimpClient__session, "request", side_effect=answers) as request:
+            client.get("/lists", endpoint="lists")
+        first, second = request.call_args_list
+        self.assertEqual(first.args[1], "https://login.mailchimp.com/oauth2/metadata")
+        self.assertEqual(first.kwargs["headers"]["Authorization"], "OAuth tok123")
+        self.assertEqual(second.args[1], "https://us6.api.mailchimp.com/3.0/lists")
+        self.assertEqual(second.kwargs["headers"]["Authorization"], "Bearer tok123")
+        self.assertNotIn("auth", second.kwargs)
+
+    def test_dc_given_skips_metadata(self):
+        client = MailchimpClient({"access_token": "tok123", "dc": "us21"})
+        with patch.object(client._MailchimpClient__session, "request", return_value=_response(200, {"ok": 1})) as request:
+            client.get("/", endpoint="ping")
+        self.assertEqual(request.call_count, 1)
+        self.assertEqual(request.call_args.args[1], "https://us21.api.mailchimp.com/3.0/")
+        self.assertEqual(request.call_args.kwargs["headers"]["Authorization"], "Bearer tok123")
+
+    def test_token_wins_over_key(self):
+        client = MailchimpClient({"access_token": "tok123", "api_key": "key-us1", "dc": "us2"})
+        with patch.object(client._MailchimpClient__session, "request", return_value=_response(200, {"ok": 1})) as request:
+            client.get("/", endpoint="ping")
+        self.assertEqual(request.call_args.kwargs["headers"]["Authorization"], "Bearer tok123")
+        self.assertNotIn("auth", request.call_args.kwargs)
+
+    def test_revoked_token_in_a_200_is_an_auth_error_without_the_token(self):
+        client = MailchimpClient({"access_token": "secret-token-value"})
+        revoked = _response(200, {"error": "invalid_token", "error_description": "Unable to load login and user"})
+        with patch.object(client._MailchimpClient__session, "request", return_value=revoked) as request:
+            with self.assertRaises(MailchimpAuthError) as caught:
+                client.get("/lists", endpoint="lists")
+        self.assertEqual(request.call_count, 1)
+        self.assertIn("invalid_token", str(caught.exception))
+        self.assertIn("sign in to Mailchimp again", str(caught.exception))
+        self.assertNotIn("secret-token-value", str(caught.exception))
+
+    def test_refused_token_401_says_sign_in(self):
+        client = MailchimpClient({"access_token": "tok", "dc": "us1"})
+        with patch.object(client._MailchimpClient__session, "request", return_value=_response(401, {"title": "API Key Invalid"})):
+            with self.assertRaises(MailchimpAuthError) as caught:
+                client.get("/", endpoint="ping")
+        self.assertIn("refused the sign-in", str(caught.exception))

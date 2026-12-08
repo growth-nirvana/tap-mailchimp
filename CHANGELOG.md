@@ -1,5 +1,9 @@
 # Changelog
 
+# 1.5.0+aria.2 (growth-nirvana, the `aria` branch)
+  * `access_token` (an OAuth token: Mailchimp's never expire) signs in as well as `api_key`, and wins when both are set: API calls send `Authorization: Bearer <token>`; the data center comes from `dc` when given, else from Mailchimp's OAuth metadata (`api_endpoint`)
+  * A revoked token (metadata answers 200 `{"error": "invalid_token"}`, or a 401) fails at once as an auth error saying to sign in again, never the token or Mailchimp's answer
+
 # 1.5.0+aria.1 (growth-nirvana, the `aria` branch)
   * `max_concurrency` (1-10, Mailchimp's limit per key): after the first page, a collection's pages are fetched side by side and still written in order (at most that many pages held)
   * One `REQUEST FAILED {json}` line per request given up on (tap, stream, status, Mailchimp's title as one word, attempts, seconds), never the key or URL; 429/5xx/timeouts still retried with back-off first
