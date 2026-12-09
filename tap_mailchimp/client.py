@@ -67,6 +67,9 @@ def _gave_up(details):
                        details.get('tries', 1),
                        details.get('elapsed'))
 
+METADATA_URL = 'https://login.mailchimp.com/oauth2/metadata'
+_DC = re.compile(r'^[a-z]+[0-9]+$')
+
 def data_center(config):
     """The data center an API key belongs to: `dc` when given, else the key's suffix
     (Mailchimp keys end in -<dc>, e.g. ...-us21)."""
@@ -92,7 +95,8 @@ def _title(response):
 class MailchimpClient:
     def __init__(self, config):
         self.__user_agent = config.get('user_agent')
-        self.__access_token = config.get('access_token')
+        # An OAuth access token (Mailchimp's never expire) or an API key; the token wins.
+        self.__access_token = (config.get('access_token') or '').strip() or None
         self.__api_key = (config.get('api_key') or '').strip() or None
         self.__session = requests.Session()
         # Pages of one endpoint are fetched side by side (sync.fetch_pages), at most this many at
@@ -131,6 +135,9 @@ class MailchimpClient:
         if not self.__access_token and self.__api_key:
             self.__base_url = 'https://{}.api.mailchimp.com'.format(
                 data_center(config))
+        elif self.__access_token and config.get('dc') and _DC.match(str(config['dc']).strip()):
+            # The data center is known (the runner read it at sign-in): no metadata call.
+            self.__base_url = 'https://{}.api.mailchimp.com'.format(str(config['dc']).strip())
 
     def __enter__(self):
         return self
@@ -139,20 +146,19 @@ class MailchimpClient:
         self.__session.close()
 
     def get_base_url(self):
-        data = self.request('GET',
-                            url='https://login.mailchimp.com/oauth2/metadata',
-                            endpoint='base_url')
-        # Mailchimp's OAuth metadata endpoint returns HTTP 200 even when the
-        # access_token is invalid or expired — the auth failure is indicated by
-        # the absence of 'api_endpoint' in the response body rather than a
-        # non-2xx status code, so response.raise_for_status() won't catch it.
-        if 'api_endpoint' not in data:
-            raise Exception(
-                'Unable to retrieve Mailchimp API endpoint. '
-                'The OAuth metadata response did not contain "api_endpoint". '
-                'Response: {}'.format(str(data))
-            )
-        self.__base_url = data['api_endpoint']
+        """An OAuth token's API endpoint (https://<dc>.api.mailchimp.com), from Mailchimp's
+        metadata. A refused token is an auth error; the token and the answer are never logged."""
+        data = self.request('GET', url=METADATA_URL, endpoint='base_url')
+        # The metadata endpoint can answer 200 with {"error": "invalid_token"} for a revoked
+        # token, so the body says whether it worked, not the status.
+        if not isinstance(data, dict) or not data.get('api_endpoint'):
+            error = data.get('error') if isinstance(data, dict) else None
+            log_request_failed('base_url', 401, error if isinstance(error, str) else 'no_api_endpoint')
+            raise MailchimpAuthError(
+                'Mailchimp refused the sign-in ({}); sign in to Mailchimp again'.format(
+                    error if isinstance(error, str) and re.fullmatch(r'[a-z_]{1,40}', error) else 'no API endpoint'),
+                401, error if isinstance(error, str) else None)
+        self.__base_url = str(data['api_endpoint']).rstrip('/')
 
     @backoff.on_exception(backoff.expo,
                           Timeout, # Backoff for request timeout
@@ -180,7 +186,9 @@ class MailchimpClient:
 
         if not s3:
             if self.__access_token:
-                kwargs['headers']['Authorization'] = 'OAuth {}'.format(self.__access_token)
+                # Mailchimp's metadata endpoint takes "OAuth <token>"; the API takes a Bearer token.
+                scheme = 'OAuth' if url == METADATA_URL else 'Bearer'
+                kwargs['headers']['Authorization'] = '{} {}'.format(scheme, self.__access_token)
             elif self.__api_key:
                 kwargs['auth'] = ('', self.__api_key)
             else:
@@ -211,6 +219,10 @@ class MailchimpClient:
             if status != 403:  # 403: discovery leaves the stream out; not a failure
                 log_request_failed(endpoint, status, title)
             if status == 401:
+                if self.__access_token:
+                    raise MailchimpAuthError(
+                        'Mailchimp refused the sign-in (error 401 Unauthorized{}); sign in to Mailchimp again'.format(
+                            ': ' + title if title else ''), status, title)
                 raise MailchimpAuthError(
                     'Mailchimp refused the API key (error 401 Unauthorized{}); add a working key'.format(
                         ': ' + title if title else ''), status, title)
