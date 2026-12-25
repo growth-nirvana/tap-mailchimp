@@ -20,6 +20,11 @@ MAX_RETRY_ELAPSED_TIME = 43200 # 12 hours
 # Break up reports_email_activity batches to iterate over chunks
 EMAIL_ACTIVITY_BATCH_SIZE = 100
 
+# A campaign's recipients (reports_sent_to) are read again every run until the campaign was sent
+# this many days ago; read once after that, they are settled and skipped (bookmark
+# reports_sent_to.<campaign id>.settled), so a run does not re-read every recipient ever sent.
+SENT_TO_SETTLED_DAYS = 30
+
 class BatchExpiredError(Exception):
     pass
 
@@ -86,7 +91,8 @@ def sync_endpoint(client,
                   bookmark_path,
                   bookmark_query_field,
                   bookmark_field,
-                  parent_ids=None):
+                  parent_ids=None,
+                  send_times=None):
     bookmark_path = bookmark_path + ['datetime']
     last_datetime = get_bookmark(state, bookmark_path, start_date)
     ids = []
@@ -96,6 +102,8 @@ def sync_endpoint(client,
         _id = record.get('id')
         if _id:
             ids.append(_id)
+            if send_times is not None:
+                send_times[_id] = record.get('send_time')
         record.pop('_links', None)
         # Ids of the parents the path was built from (list_segment_members' segment_id).
         for field, value in (parent_ids or {}).items():
@@ -198,6 +206,7 @@ def sync_stream(client,
     if not id_path:
         id_path = []
 
+    send_times = {}
     dependants = get_dependants(endpoint_config)
     should_stream, should_persist = should_sync_stream(streams_to_sync,
                                                        dependants,
@@ -217,7 +226,8 @@ def sync_stream(client,
                                    endpoint_config.get('bookmark_query_field'),
                                    endpoint_config.get('bookmark_field'),
                                    parent_ids={field: id_path[index] for field, index
-                                               in endpoint_config.get('parent_ids', {}).items()})
+                                               in endpoint_config.get('parent_ids', {}).items()},
+                                   send_times=send_times)
 
         if endpoint_config.get('store_ids'):
             id_bag[stream_name] = stream_ids
@@ -225,7 +235,11 @@ def sync_stream(client,
         children = endpoint_config.get('children')
         if children:
             for child_stream_name, child_endpoint_config in children.items():
+                settled_days = child_endpoint_config.get('settled_after_days')
                 for _id in stream_ids:
+                    if settled_days is not None and \
+                       get_bookmark(state, [child_stream_name, _id, 'settled'], False):
+                        continue
                     sync_stream(client,
                                 catalog,
                                 state,
@@ -238,6 +252,21 @@ def sync_stream(client,
                                 # a state's bookmark for a stream is that stream's progress only.
                                 bookmark_path=[child_stream_name] + id_path + [_id],
                                 id_path=id_path + [_id])
+                    if settled_days is not None and \
+                       child_stream_name in streams_to_sync['selected_streams'] and \
+                       is_settled(send_times.get(_id), settled_days):
+                        write_bookmark(state, [child_stream_name, _id, 'settled'], True)
+
+def is_settled(send_time, days, now=None):
+    """True when send_time (an ISO date-time) is more than `days` days before now."""
+    if not send_time:
+        return False
+    try:
+        sent = strptime_to_utc(send_time)
+    except (ValueError, TypeError):
+        return False
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    return now - sent > datetime.timedelta(days=days)
 
 def get_batch_info(client, batch_id):
     try:
@@ -613,6 +642,11 @@ def sync(client, catalog, state, start_date):
             'children': {
                 'unsubscribes': {
                     'path': '/reports/{}/unsubscribed'
+                },
+                'reports_sent_to': {
+                    'path': '/reports/{}/sent-to',
+                    'data_path': 'sent_to',
+                    'settled_after_days': SENT_TO_SETTLED_DAYS
                 }
             }
         },
