@@ -104,6 +104,15 @@ def sync_endpoint(client,
             ids.append(_id)
             if send_times is not None:
                 send_times[_id] = record.get('send_time')
+        # An A/B (variate) campaign sends its winner as a separate "variate-child" campaign,
+        # which /campaigns?status=sent never lists, and the parent's own email activity is
+        # empty once the winner is sent. Carry the winner's id along with the parent's, so
+        # its activity and recipients are read too.
+        winner = (record.pop('variate_settings', None) or {}).get('winning_campaign_id')
+        if stream_name == 'campaigns' and winner and winner != _id and winner not in ids:
+            ids.append(winner)
+            if send_times is not None:
+                send_times[winner] = record.get('send_time')
         record.pop('_links', None)
         # Ids of the parents the path was built from (list_segment_members' segment_id).
         for field, value in (parent_ids or {}).items():
@@ -115,8 +124,10 @@ def sync_endpoint(client,
     params = dict(static_params)
     if bookmark_query_field:
         params[bookmark_query_field] = last_datetime
-    params['fields'] = format_selected_fields(catalog, stream_name, data_key,
-                                              skip=set(parent_ids or {}))
+    params['fields'] = format_selected_fields(
+        catalog, stream_name, data_key, skip=set(parent_ids or {}),
+        extra_fields=[data_key + '.variate_settings.winning_campaign_id']
+        if stream_name == 'campaigns' else None)
     LOGGER.info('%s - Syncing %s%s', stream_name, path,
                 ' since {}'.format(last_datetime) if bookmark_query_field else '')
 

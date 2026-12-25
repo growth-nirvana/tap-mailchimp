@@ -3,6 +3,7 @@
 # 1.5.0+aria.3 (growth-nirvana, the `aria` branch)
   * New stream `reports_sent_to` (`GET /reports/{campaign_id}/sent-to`): every recipient of each sent campaign, with or without activity (status sent/hard/soft, open_count, last_open, absplit_group), keyed (campaign_id, email_id). Fivetran's `campaign_recipient` equivalent; `reports_email_activity` has rows only for opens, clicks and bounces
   * A campaign sent more than 30 days ago is read once more and then marked settled (`bookmarks.reports_sent_to.<campaign id>.settled`) and skipped, so a run doesn't re-read every recipient ever sent. Only when the stream is selected; other streams are unchanged
+  * A/B (variate) campaigns: each sent parent's `variate_settings.winning_campaign_id` (the "variate-child" campaign Mailchimp sends to the rest of the audience, which `/campaigns?status=sent` never lists) is added to the campaign ids, so its `reports_email_activity`, `unsubscribes` and `reports_sent_to` are read too. The parent's own email activity is empty once the winner is sent. The `campaigns` stream itself is unchanged (variate_settings is read, not written)
 
 # 1.5.0+aria.2 (growth-nirvana, the `aria` branch)
   * `access_token` (an OAuth token: Mailchimp's never expire) signs in as well as `api_key`, and wins when both are set: API calls send `Authorization: Bearer <token>`; the data center comes from `dc` when given, else from Mailchimp's OAuth metadata (`api_endpoint`)
