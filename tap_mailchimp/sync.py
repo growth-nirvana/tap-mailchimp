@@ -25,6 +25,23 @@ EMAIL_ACTIVITY_BATCH_SIZE = 100
 # reports_sent_to.<campaign id>.settled), so a run does not re-read every recipient ever sent.
 SENT_TO_SETTLED_DAYS = 30
 
+# A/B (variate) test combination id -> its parent campaign id. Mailchimp reports a test
+# combination's email activity, unsubscribes and recipients under the combination's own id
+# (/reports/{combination id}/...), not under the parent's. Rows read that way are written
+# under the parent's campaign_id with the combination's id in combination_id, as Fivetran does.
+COMBINATION_PARENTS = {}
+
+# Fields the tap fills itself: never asked of Mailchimp.
+TAP_FILLED_FIELDS = {'combination_id'}
+
+def attribute_combination(record):
+    """A row read under a test combination's id is the parent campaign's row."""
+    parent = COMBINATION_PARENTS.get(record.get('campaign_id'))
+    if parent:
+        record['combination_id'] = record['campaign_id']
+        record['campaign_id'] = parent
+    return record
+
 class BatchExpiredError(Exception):
     pass
 
@@ -108,11 +125,24 @@ def sync_endpoint(client,
         # which /campaigns?status=sent never lists, and the parent's own email activity is
         # empty once the winner is sent. Carry the winner's id along with the parent's, so
         # its activity and recipients are read too.
-        winner = (record.pop('variate_settings', None) or {}).get('winning_campaign_id')
+        variate = record.pop('variate_settings', None) or {}
+        winner = variate.get('winning_campaign_id')
         if stream_name == 'campaigns' and winner and winner != _id and winner not in ids:
             ids.append(winner)
             if send_times is not None:
                 send_times[winner] = record.get('send_time')
+        # Each test combination's own activity, unsubscribes and recipients (the test phase,
+        # before the winner went out) are read under the combination's id and written under
+        # the parent's.
+        if stream_name == 'campaigns' and _id:
+            for combination in variate.get('combinations') or []:
+                combination_id = (combination or {}).get('id')
+                if combination_id and combination_id != _id and combination_id not in ids:
+                    COMBINATION_PARENTS[combination_id] = _id
+                    ids.append(combination_id)
+                    if send_times is not None:
+                        send_times[combination_id] = record.get('send_time')
+        attribute_combination(record)
         record.pop('_links', None)
         # Ids of the parents the path was built from (list_segment_members' segment_id).
         for field, value in (parent_ids or {}).items():
@@ -126,7 +156,8 @@ def sync_endpoint(client,
         params[bookmark_query_field] = last_datetime
     params['fields'] = format_selected_fields(
         catalog, stream_name, data_key, skip=set(parent_ids or {}),
-        extra_fields=[data_key + '.variate_settings.winning_campaign_id']
+        extra_fields=[data_key + '.variate_settings.winning_campaign_id',
+                      data_key + '.variate_settings.combinations.id']
         if stream_name == 'campaigns' else None)
     LOGGER.info('%s - Syncing %s%s', stream_name, path,
                 ' since {}'.format(last_datetime) if bookmark_query_field else '')
@@ -341,7 +372,7 @@ def stream_email_activity(client, catalog, state, archive_url):
                     new_activity = dict(record_template)
                     for key, value in activity.items():
                         new_activity[key] = value
-                    yield new_activity
+                    yield attribute_combination(new_activity)
 
     write_schema(catalog, stream_name)
 
@@ -479,7 +510,7 @@ def format_selected_fields(catalog, stream_name, data_key, extra_fields=None, sk
     fields = catalog.get_stream(stream_name).schema.properties.keys()
     formatted_field_names = []
     for field in fields:
-        if field in skip:  # filled by the tap, not Mailchimp
+        if field in skip or field in TAP_FILLED_FIELDS:  # filled by the tap, not Mailchimp
             continue
         field_metadata = mdata.get(('properties', field))
         if should_sync_field(field_metadata.get('inclusion'), field_metadata.get('selected')):

@@ -3,6 +3,7 @@
   "additionalProperties": false,
   "properties": {
     "campaign_id": {"type": ["null", "string"]},
+    "combination_id": {"type": ["null", "string"]},
     "list_id": {"type": ["null", "string"]},
     "list_is_active": {"type": ["null", "boolean"]},
     "email_id": {"type": ["null", "string"]},
