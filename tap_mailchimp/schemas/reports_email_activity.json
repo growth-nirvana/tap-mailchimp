@@ -7,6 +7,12 @@
         "string"
       ]
     },
+    "combination_id": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
     "list_id": {
       "type": [
         "string"

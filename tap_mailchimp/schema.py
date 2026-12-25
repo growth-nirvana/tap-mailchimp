@@ -48,6 +48,14 @@ STREAMS = {
         ],
         'parent_stream': 'campaigns',
     },
+    # Every recipient of a sent campaign (GET /reports/{id}/sent-to), with or without activity.
+    'reports_sent_to': {
+        'key_properties': [
+            'campaign_id',
+            'email_id'
+        ],
+        'parent_stream': 'campaigns',
+    },
 }
 
 def get_abs_path(path):
